@@ -20,9 +20,12 @@
     snapDist: 40,             // Lücken im Netz bis zu dieser Distanz (m) überbrücken
     walkUphillMax: 15,        // max. Höhenmeter bergauf für eine Überbrückung
     connectCount: 6,          // Start/Ziel an so viele nächste Netzpunkte anbinden
+    liftWalkStart: 5000,      // Start zusätzlich an Talstationen bis zu dieser Distanz (m) anbinden
+    liftWalkGoal: 1500,       // Ziel zusätzlich an Bergstationen bis zu dieser Distanz (m) anbinden
     hutMaxDist: 250,          // Gastronomie zählt als Hütte, wenn so nah am Netz
     parkingMaxDist: 500,      // Parkplätze nur so nah am Netz
     speed: { ski: 7, walk: 0.9 },
+    geoTimeout: 20000,        // so lange auf einen Standort warten, dann Meldung
   };
 
   const LIFT_TYPES = {
@@ -430,7 +433,11 @@ out center tags;`;
       }
     }
 
-    return { nodes, grid, N };
+    // Ein-/Ausstiegsstationen der Lifte (für die Anbindung von Start und Ziel)
+    const boardNodes = new Set(), arriveNodes = new Set();
+    for (const n of nodes) for (const e of n.out) if (e.kind === 'lift') { boardNodes.add(n); arriveNodes.add(e.to); }
+
+    return { nodes, grid, N, boardNodes: [...boardNodes], arriveNodes: [...arriveNodes] };
   }
 
   // ------------------------------------------------------------------
@@ -484,11 +491,36 @@ out center tags;`;
     return nearest.filter((x) => x.d <= lim);
   }
 
+  // Nächste Punkte aus einer Liste (z. B. Talstationen) bis maxDist
+  function nearestOf(list, lat, lon, k, maxDist) {
+    return list
+      .map((n) => ({ n, d: dist(lat, lon, n.lat, n.lon) }))
+      .filter((x) => x.d <= maxDist)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, k);
+  }
+  function mergeCandidates(...lists) {
+    const m = new Map();
+    for (const l of lists) for (const x of l) if (!m.has(x.n) || x.d < m.get(x.n).d) m.set(x.n, x);
+    return [...m.values()];
+  }
+
   function findRoute(g, from, goal) {
-    const starts = nearestNodes(g, from.lat, from.lng, CFG.connectCount);
+    // Start: nächste Netzpunkte + nächste Talstationen (falls die nahen Punkte eine Sackgasse sind,
+    // z. B. das Ende der Talabfahrt im Ort)
+    const starts = mergeCandidates(
+      nearestNodes(g, from.lat, from.lng, CFG.connectCount),
+      nearestOf(g.boardNodes, from.lat, from.lng, 4, CFG.liftWalkStart),
+    );
     let ends;
     if (goal.node) ends = [{ n: goal.node, d: 0 }];
-    else ends = nearestNodes(g, goal.latlng.lat, goal.latlng.lng, CFG.connectCount);
+    else {
+      // Ziel: nächste Netzpunkte + nächste Bergstationen (falls die nahen Punkte nur Pistenanfänge sind)
+      ends = mergeCandidates(
+        nearestNodes(g, goal.latlng.lat, goal.latlng.lng, CFG.connectCount),
+        nearestOf(g.arriveNodes, goal.latlng.lat, goal.latlng.lng, 4, CFG.liftWalkGoal),
+      );
+    }
     if (!starts.length || !ends.length) return null;
 
     const endCost = new Map(ends.map((e) => [e.n, e]));
@@ -803,6 +835,7 @@ out center tags;`;
     }
     if (!state.firstFix) {
       state.firstFix = true;
+      clearTimeout(state.geoTimer);
       if (!state.shared) map.setView(ll, 14);
       state.loadToken++; // ggf. laufendes Laden um geteilten Punkt verwerfen
       state.loading = false;
@@ -813,23 +846,46 @@ out center tags;`;
     else maybeAutoRoute();
   }
 
+  const GEO_MSG = {
+    denied: 'Kein Standortzugriff. Bitte im Browser erlauben (am Mac zusätzlich: Systemeinstellungen → Datenschutz & Sicherheit → Ortungsdienste).',
+    unavailable: 'Standort nicht verfügbar. Sind die Ortungsdienste am Gerät eingeschaltet?',
+    timeout: 'Kein Standort gefunden. Bitte Ortungsdienste prüfen oder unter freien Himmel gehen. Die Suche läuft im Hintergrund weiter.',
+  };
+
+  // Kein Standort: klare Meldung statt endlos zu laden; die Suche läuft weiter
+  function geoFailed(msg) {
+    if (state.me) return;
+    clearTimeout(state.geoTimer);
+    setStatus(msg, { error: true });
+    if (state.shared && !state.graph && !state.loading) loadArea();
+  }
+
   function onPosErr(err) {
     if (state.me) return;
-    const msg = err.code === 1
-      ? 'Kein Standortzugriff. Bitte in den Browser-Einstellungen erlauben.'
-      : 'GPS-Standort wird gesucht …';
-    setStatus(msg, { error: err.code === 1, spin: err.code !== 1 });
-    if (state.shared && !state.graph && !state.loading) loadArea();
+    if (err.code === 1) geoFailed(GEO_MSG.denied);
+    else if (err.code === 2) geoFailed(GEO_MSG.unavailable);
+    else geoFailed(GEO_MSG.timeout);
   }
 
   function startGeo() {
     if (!('geolocation' in navigator)) {
-      setStatus('Dein Browser liefert keinen Standort.', { error: true });
-      if (state.shared) loadArea();
+      geoFailed('Dein Browser liefert keinen Standort.');
       return;
     }
     setStatus('Suche GPS-Standort …', { spin: true });
-    navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+    // Falls der Browser gar nicht antwortet (z. B. Abfrage nie beantwortet)
+    state.geoTimer = setTimeout(() => geoFailed(GEO_MSG.timeout), CFG.geoTimeout);
+    navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 5000, timeout: CFG.geoTimeout });
+  }
+
+  // Testmodus: ?test=47.70,14.15 simuliert einen festen Standort (ohne GPS)
+  function readTestPos() {
+    const v = new URLSearchParams(location.search).get('test');
+    const m = v && /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(v);
+    if (!m) return null;
+    const lat = parseFloat(m[1]), lon = parseFloat(m[2]);
+    if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) return null;
+    return { lat, lon };
   }
 
   els.locate.addEventListener('click', () => {
@@ -917,5 +973,12 @@ out center tags;`;
   // Start
   // ------------------------------------------------------------------
   setShared(readShared());
-  startGeo();
+  const testPos = readTestPos();
+  if (testPos) {
+    document.body.classList.add('test-mode');
+    toast('Testmodus: Standort simuliert');
+    onPos({ coords: { latitude: testPos.lat, longitude: testPos.lon, accuracy: 5 } });
+  } else {
+    startGeo();
+  }
 })();
